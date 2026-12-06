@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import os
+import io
+import zipfile
+import shutil
+import hashlib
 import re
 import subprocess
 import tempfile
@@ -18,7 +22,7 @@ APP_DIR = Path(__file__).resolve().parent
 ENV_PROJECTS_ROOT = os.environ.get("PATCHER_ROOT")
 PROJECTS_ROOT_LOCKED = bool(ENV_PROJECTS_ROOT)
 PROJECTS_ROOT = Path(ENV_PROJECTS_ROOT or Path.cwd()).expanduser().resolve()
-MAX_PATCH_BYTES = 5 * 1024 * 1024
+MAX_PATCH_BYTES = 100 * 1024 * 1024
 CONFIG_FILE = Path(__file__).with_name("patcher_config.json")
 DEFAULT_CONFIG = {"pinned": [], "commands": [], "projects_root": None}
 
@@ -135,11 +139,111 @@ def validate_patch_paths(data: bytes) -> None:
 async def read_patch(upload: UploadFile) -> bytes:
     data = await upload.read(MAX_PATCH_BYTES + 1)
     if len(data) > MAX_PATCH_BYTES:
-        raise HTTPException(413, "Patch demasiado grande (máximo 5 MB)")
+        raise HTTPException(413, "Patch demasiado grande (máximo 100 MiB)")
     if not data.strip():
         raise HTTPException(400, "Patch vacío")
     validate_patch_paths(data)
     return data
+
+
+# ZIP updates are converted to reversible Git patches against the current files.
+ZIP_PATCHES = {}
+ZIP_LIMIT = 100 * 1024 * 1024
+
+
+def zip_to_patch(project: Path, raw: bytes) -> bytes:
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive, tempfile.TemporaryDirectory(prefix='patcher-zip-') as tmp:
+            root = Path(tmp)
+            entries = []
+            seen = set()
+            total = 0
+            for item in archive.infolist():
+                name = item.filename
+                parts = name.rstrip('/').split('/')
+                if any(x in ('', '.', '..') for x in parts) or '\\' in name or ':' in name:
+                    raise ValueError(f'Ruta insegura: {name}')
+                if parts[0] == '__MACOSX' or parts[-1] == '.DS_Store':
+                    continue
+                if any(x.lower() in {'.git', '.gitmodules', '.venv', 'venv', 'node_modules', 'patcher_config.json', '.env'} or x.lower().startswith('.env.') for x in parts):
+                    raise ValueError(f'Ruta protegida: {name}')
+                mode = (item.external_attr >> 16) & 0o170000
+                if mode not in (0, 0o100000, 0o040000):
+                    raise ValueError(f'Tipo de archivo no permitido: {name}')
+                if item.is_dir():
+                    continue
+                key = '/'.join(parts).casefold()
+                if key in seen:
+                    raise ValueError(f'Ruta duplicada: {name}')
+                seen.add(key)
+                total += item.file_size
+                if total > ZIP_LIMIT or len(entries) >= 10000:
+                    raise ValueError('ZIP excede los límites de extracción')
+                dest = project.joinpath(*parts)
+                if any(p.is_symlink() for p in [dest, *dest.parents] if p != project and project in p.parents):
+                    raise ValueError(f'Enlace simbólico no permitido: {name}')
+                if dest.exists() and not dest.is_file():
+                    raise ValueError(f'Conflicto de ruta: {name}')
+                target = root.joinpath(*parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if dest.is_file():
+                    shutil.copy2(dest, target)
+                entries.append((item, target))
+            def git(*args):
+                result = run_git(root, *args)
+                if result.returncode:
+                    raise ValueError(decode(result.stderr))
+                return result.stdout
+            # Binary patch object IDs must match the destination repository format.
+            fmt = run_git(project, 'rev-parse', '--show-object-format')
+            object_format = decode(fmt.stdout)
+            if fmt.returncode or object_format not in ('sha1', 'sha256'):
+                raise ValueError('No se pudo determinar el formato de objetos Git del proyecto')
+            git('init', '-q', '--object-format=' + object_format)
+            git('add', '-f', '--all')
+            git('-c', 'user.name=Patcher', '-c', 'user.email=patcher@localhost', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Base', '--allow-empty')
+            for item, target in entries:
+                target.write_bytes(archive.read(item))
+            git('add', '-f', '--all')
+            data = git('diff', '--cached', '--binary', '--full-index', '--no-abbrev', '--no-renames', '--no-ext-diff', 'HEAD')
+            if not data:
+                raise ValueError('El ZIP no contiene cambios')
+            if len(data) > MAX_PATCH_BYTES:
+                raise ValueError('El patch generado supera 100 MiB')
+            return data
+    except (ValueError, OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+async def read_update(project: Path, upload: UploadFile, *, prepare=False) -> bytes:
+    if not (upload.filename or '').lower().endswith('.zip'):
+        return await read_patch(upload)
+    raw = await upload.read(MAX_PATCH_BYTES + 1)
+    if len(raw) > MAX_PATCH_BYTES:
+        raise HTTPException(413, 'ZIP demasiado grande')
+    key = (str(project), hashlib.sha256(raw).hexdigest())
+    if prepare:
+        data = zip_to_patch(project, raw)
+        ZIP_PATCHES[key] = data
+        while len(ZIP_PATCHES) > 4:
+            ZIP_PATCHES.pop(next(iter(ZIP_PATCHES)))
+    if key not in ZIP_PATCHES:
+        raise HTTPException(409, 'Vuelve a cargar el ZIP para validarlo; la sesión expiró')
+    return ZIP_PATCHES[key]
+
+
+def preview_patch(data: bytes) -> str:
+    lines = []
+    binary = False
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("diff --git "):
+            binary = False
+        if line == "GIT binary patch":
+            binary = True
+            lines.append("GIT binary patch (contenido binario oculto)")
+        elif not binary:
+            lines.append(line)
+    return "\n".join(lines)[:120000]
 
 
 def git_with_temp_patch(project: Path, data: bytes, *args: str):
@@ -147,7 +251,7 @@ def git_with_temp_patch(project: Path, data: bytes, *args: str):
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        return run_git(project, "apply", *args, name)
+        return run_git(project, "apply", "--binary", *args, name)
     finally:
         try:
             os.unlink(name)
@@ -290,7 +394,7 @@ def execute_command(command_id: str, req: PinRequest):
 @app.post("/api/check")
 async def check(project: str = Form(...), patch: UploadFile = File(...)):
     p = project_path(project)
-    data = await read_patch(patch)
+    data = await read_update(p, patch, prepare=True)
 
     check_result = git_with_temp_patch(p, data, "--check")
     ok = check_result.returncode == 0
@@ -306,6 +410,7 @@ async def check(project: str = Form(...), patch: UploadFile = File(...)):
                 add, delete, filename = parts
                 files.append({
                     "file": filename,
+                    "binary": add == "-" and delete == "-",
                     "added": None if add == "-" else int(add),
                     "deleted": None if delete == "-" else int(delete),
                 })
@@ -316,14 +421,14 @@ async def check(project: str = Form(...), patch: UploadFile = File(...)):
         "error": decode(check_result.stderr) or decode(check_result.stdout) if not ok else "",
         "stat": decode(stat.stdout),
         "files": files,
-        "preview": data.decode("utf-8", errors="replace")[:120000],
+        "preview": preview_patch(data),
     }
 
 
 @app.post("/api/apply")
 async def apply_patch(project: str = Form(...), patch: UploadFile = File(...)):
     p = project_path(project)
-    data = await read_patch(patch)
+    data = await read_update(p, patch)
 
     check_result = git_with_temp_patch(p, data, "--check")
     if check_result.returncode != 0:
@@ -339,7 +444,7 @@ async def apply_patch(project: str = Form(...), patch: UploadFile = File(...)):
 @app.post("/api/reverse-check")
 async def reverse_check(project: str = Form(...), patch: UploadFile = File(...)):
     p = project_path(project)
-    data = await read_patch(patch)
+    data = await read_update(p, patch)
     result = git_with_temp_patch(p, data, "--reverse", "--check")
     return {"ok": result.returncode == 0, "error": decode(result.stderr)}
 
@@ -347,7 +452,7 @@ async def reverse_check(project: str = Form(...), patch: UploadFile = File(...))
 @app.post("/api/reverse")
 async def reverse(project: str = Form(...), patch: UploadFile = File(...)):
     p = project_path(project)
-    data = await read_patch(patch)
+    data = await read_update(p, patch)
     check = git_with_temp_patch(p, data, "--reverse", "--check")
     if check.returncode != 0:
         raise HTTPException(409, decode(check.stderr) or "No se puede deshacer este patch")
@@ -383,11 +488,11 @@ button,select,input,textarea{font:inherit}.app{max-width:1100px;margin:0 auto;pa
 <body><main class="app">
 <div class="top"><div class="brand">Patcher</div><div class="rootWrap"><div id="root" class="root"></div><span id="rootLock" class="rootLock hidden">PATCHER_ROOT</span><button id="rootChange" class="rootChange hidden">Cambiar</button></div></div>
 <div class="projectHub"><div id="searchShell" class="searchShell"><span class="searchIcon">⌕</span><input id="projectSearch" class="search" autocomplete="off" placeholder="Buscar proyecto…"><button id="clearProject" class="clearProject" title="Limpiar selección">×</button><div id="projectMenu" class="projectMenu hidden"></div></div><div id="quick" class="quick"></div></div>
-<div id="drop" class="drop"><div><strong>Arrastra un .patch aquí</strong><span>o haz clic para seleccionarlo</span><input id="file" type="file" accept=".patch,.diff,text/x-diff" hidden></div></div>
+<div id="drop" class="drop"><div><strong>Arrastra un .patch, .diff o .zip aquí</strong><span>o haz clic para seleccionarlo</span><input id="file" type="file" accept=".patch,.diff,.zip,text/x-diff,application/zip" hidden></div></div>
 <section id="card" class="card hidden">
- <div class="status"><div><div id="filename" class="name"></div><div id="message"></div></div><div id="totals" class="summary"></div></div>
+ <div class="status"><div><div id="filename" class="name"></div><div id="message"></div></div><div id="totals" class="summary"></div><button id="closePatch" title="Retirar patch de la vista" aria-label="Cerrar patch">×</button></div>
  <div id="error" class="error hidden"></div><div id="files" class="files"></div>
- <div class="actions"><button id="previewBtn">Ver cambios</button><button id="applyBtn" class="primary">Aplicar patch</button><button id="undoBtn" class="hidden">Deshacer</button></div>
+ <div class="actions"><button id="previewBtn">Ver cambios</button><button id="applyBtn" class="primary">Aplicar patch</button><button id="undoBtn" class="hidden">Deshacer</button><button id="doneBtn" class="hidden" title="Cerrar sin revertir cambios">Finalizar</button></div>
  <div id="preview" class="diffViewer hidden"></div>
 </section>
 <section class="commands"><div class="cmdHead"><strong>Comandos rápidos</strong><button id="newCmd">+ Nuevo comando</button></div><div id="cmdList" class="cmdList"></div><div id="cmdForm" class="cmdForm hidden"><input id="cmdName" placeholder="Nombre, ej. Reiniciar servidor"><textarea id="cmdText" placeholder="Un comando por línea&#10;docker compose down&#10;docker compose up -d"></textarea><div class="actions"><button id="saveCmd" class="primary">Guardar</button><button id="cancelCmd">Cancelar</button></div></div></section>
@@ -401,25 +506,30 @@ function currentProject(){return allProjects.find(p=>p.id===selectedProject)||nu
 function projectLabel(p){return p.display||p.name}
 function renderProjectMenu(){const input=$('#projectSearch'),q=input.value.toLowerCase().trim();const list=allProjects.filter(p=>!q||p.name.toLowerCase().includes(q)||(p.container||'').toLowerCase().includes(q)||(p.display||'').toLowerCase().includes(q)||p.url.toLowerCase().includes(q)).slice(0,40);const menu=$('#projectMenu');menu.innerHTML=list.length?list.map(p=>`<button class="projectResult ${selectedProject===p.id?'active':''}" data-project="${esc(p.id)}"><span class="projectName">${p.nested?'<span style="color:var(--muted);font-weight:400">'+esc(p.container)+' / </span>':''}${esc(p.name)}</span><span class="projectUrl">${p.git?esc(p.url.replace('http://','')):'Sin Git · '+esc(p.url.replace('http://',''))}</span><span class="star" data-pin="${esc(p.id)}" title="${config.pinned.includes(p.id)?'Quitar de fijados':'Fijar proyecto'}">${config.pinned.includes(p.id)?'★':'☆'}</span></button>`).join(''):`<div class="summary" style="padding:14px">No hay proyectos que coincidan.</div>`;menu.classList.remove('hidden');$('#searchShell').classList.add('open');menu.querySelectorAll('[data-project]').forEach(row=>row.onclick=e=>{if(e.target.closest('[data-pin]'))return;selectProject(row.dataset.project)});menu.querySelectorAll('[data-pin]').forEach(star=>star.onclick=async e=>{e.stopPropagation();await togglePin(star.dataset.pin);renderProjectMenu()})}
 function closeProjectMenu(){ $('#projectMenu').classList.add('hidden');$('#searchShell').classList.remove('open') }
-function selectProject(id){const p=allProjects.find(x=>x.id===id);if(!p)return;selectedProject=id;$('#projectSearch').value=projectLabel(p);$('#clearProject').classList.add('show');closeProjectMenu();renderQuick();renderCommands();$('#terminal').classList.add('hidden');if(currentFile)checkFile(currentFile)}
-function clearProject(){selectedProject='';$('#projectSearch').value='';$('#clearProject').classList.remove('show');renderQuick();renderCommands();$('#terminal').classList.add('hidden');$('#projectSearch').focus();renderProjectMenu()}
+function selectProject(id){const p=allProjects.find(x=>x.id===id);if(!p)return;if(selectedProject!==id)clearPatch();selectedProject=id;$('#projectSearch').value=projectLabel(p);$('#clearProject').classList.add('show');closeProjectMenu();renderQuick();renderCommands();$('#terminal').classList.add('hidden')}
+function clearProject(){clearPatch();selectedProject='';$('#projectSearch').value='';$('#clearProject').classList.remove('show');renderQuick();renderCommands();$('#terminal').classList.add('hidden');$('#projectSearch').focus();renderProjectMenu()}
 function renderQuick(){const map=new Map(allProjects.map(p=>[p.id,p]));$('#quick').innerHTML=config.pinned.map(id=>map.get(id)).filter(Boolean).map(p=>`<button data-project="${esc(p.id)}" class="${selectedProject===p.id?'active':''}"><span class="star">★</span>${esc(p.display||p.name)}</button>`).join('');$('#quick').querySelectorAll('button').forEach(b=>b.onclick=()=>selectProject(b.dataset.project))}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function togglePin(project){if(!project)return;const r=await fetch('/api/pins/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project})});const d=await r.json();if(r.ok){config=d.config;renderQuick()}}
 $('#projectSearch').addEventListener('focus',()=>{const p=currentProject();if(p){$('#projectSearch').value='';}renderProjectMenu()});
-$('#projectSearch').addEventListener('input',()=>{if(selectedProject)selectedProject='';$('#clearProject').classList.toggle('show',!!$('#projectSearch').value);renderQuick();renderCommands();renderProjectMenu()});
+$('#projectSearch').addEventListener('input',()=>{if(selectedProject){clearPatch();selectedProject='';}$('#clearProject').classList.toggle('show',!!$('#projectSearch').value);renderQuick();renderCommands();renderProjectMenu()});
 $('#projectSearch').addEventListener('keydown',e=>{if(e.key==='Escape'){const p=currentProject();if(p)$('#projectSearch').value=projectLabel(p);closeProjectMenu();$('#projectSearch').blur()}});
 $('#clearProject').onclick=e=>{e.preventDefault();clearProject()};
 document.addEventListener('click',e=>{if(!e.target.closest('.projectHub')){const p=currentProject();if(p)$('#projectSearch').value=projectLabel(p);closeProjectMenu()}});
 const drop=$('#drop'),input=$('#file');drop.onclick=()=>input.click();input.onchange=()=>input.files[0]&&checkFile(input.files[0]);
 ['dragenter','dragover'].forEach(e=>drop.addEventListener(e,x=>{x.preventDefault();drop.classList.add('drag')}));['dragleave','drop'].forEach(e=>drop.addEventListener(e,x=>{x.preventDefault();drop.classList.remove('drag')}));drop.addEventListener('drop',e=>{const f=e.dataTransfer.files[0];if(f)checkFile(f)});
+let patchGeneration=0;
+function clearPatch(){patchGeneration++;currentFile=null;currentCheck=null;input.value='';$('#card').classList.add('hidden');$('#error').classList.add('hidden');$('#error').textContent='';$('#preview').classList.add('hidden');$('#preview').innerHTML='';$('#previewBtn').textContent='Ver cambios';$('#files').innerHTML='';$('#totals').textContent='';$('#applyBtn').disabled=true;$('#undoBtn').disabled=false;$('#undoBtn').classList.add('hidden');$('#doneBtn').classList.add('hidden')}
+$('#closePatch').onclick=clearPatch;
+$('#doneBtn').onclick=clearPatch;
 function form(file){const f=new FormData();f.append('project',selectedProject);f.append('patch',file,file.name);return f}
-async function checkFile(file){if(!selectedProject){$('#projectSearch').focus();renderProjectMenu();return}currentFile=file;$('#card').classList.remove('hidden');$('#filename').textContent=file.name;$('#message').className='';$('#message').textContent='Validando…';$('#files').innerHTML='';$('#error').classList.add('hidden');$('#applyBtn').disabled=true;$('#undoBtn').classList.add('hidden');
- try{const r=await fetch('/api/check',{method:'POST',body:form(file)});const d=await r.json();if(!r.ok)throw new Error(d.detail||'Error');currentCheck=d;render(d)}catch(e){render({ok:false,message:'Error',error:e.message,files:[],preview:''})}}
-function render(d){$('#message').textContent=d.ok?'✓ '+d.message:'✕ '+d.message;$('#message').className=d.ok?'ok':'bad';$('#applyBtn').disabled=!d.ok;let a=0,z=0;for(const f of d.files||[]){a+=f.added||0;z+=f.deleted||0}$('#totals').textContent=`${(d.files||[]).length} archivo(s) · +${a} −${z}`;$('#files').innerHTML=(d.files||[]).map(f=>`<div class="file"><span>${esc(f.file)}</span><span class="add">+${f.added??'bin'}</span><span class="del">−${f.deleted??'bin'}</span></div>`).join('');renderDiff(d.preview||'');if(d.error){$('#error').textContent=d.error;$('#error').classList.remove('hidden')}else $('#error').classList.add('hidden')}
+async function checkFile(file){if(!selectedProject){$('#projectSearch').focus();renderProjectMenu();return}clearPatch();const generation=patchGeneration;currentFile=file;$('#card').classList.remove('hidden');$('#filename').textContent=file.name;$('#message').className='';$('#message').textContent='Validando…';$('#files').innerHTML='';$('#error').classList.add('hidden');$('#applyBtn').disabled=true;$('#undoBtn').classList.add('hidden');
+ if(!/\.(patch|diff|zip)$/i.test(file.name)){render({ok:false,message:'Formato no compatible',error:'Selecciona un archivo .patch, .diff o .zip.',files:[],preview:''});return}
+ try{const r=await fetch('/api/check',{method:'POST',body:form(file)});const d=await r.json();if(!r.ok)throw new Error(d.detail||'Error');if(generation!==patchGeneration)return;currentCheck=d;render(d)}catch(e){if(generation!==patchGeneration)return;render({ok:false,message:'Error',error:e.message,files:[],preview:''})}}
+function render(d){$('#message').textContent=d.ok?'✓ '+d.message:'✕ '+d.message;$('#message').className=d.ok?'ok':'bad';$('#applyBtn').disabled=!d.ok;$('#previewBtn').disabled=!d.preview;let a=0,z=0;for(const f of d.files||[]){a+=f.added||0;z+=f.deleted||0}$('#totals').textContent=`${(d.files||[]).length} archivo(s) · ${(d.files||[]).filter(f=>f.binary).length} binario(s) · +${a} −${z}`;$('#files').innerHTML=(d.files||[]).map(f=>`<div class="file"><span>${esc(f.file)}</span>${f.binary?'<span>Binario</span>':`<span class="add">+${f.added}</span><span class="del">−${f.deleted}</span>`}</div>`).join('');renderDiff(d.preview||'');if(d.error){$('#error').textContent=d.error;$('#error').classList.remove('hidden')}else $('#error').classList.add('hidden')}
 $('#previewBtn').onclick=()=>{const v=$('#preview');v.classList.toggle('hidden');$('#previewBtn').textContent=v.classList.contains('hidden')?'Ver cambios':'Ocultar cambios'};
-$('#applyBtn').onclick=async()=>{if(!currentFile)return;$('#applyBtn').disabled=true;try{const r=await fetch('/api/apply',{method:'POST',body:form(currentFile)});const d=await r.json();if(!r.ok)throw new Error(d.detail||'No se pudo aplicar');$('#message').textContent='✓ Patch aplicado';$('#message').className='ok';$('#undoBtn').classList.remove('hidden')}catch(e){$('#error').textContent=e.message;$('#error').classList.remove('hidden');$('#applyBtn').disabled=false}};
-$('#undoBtn').onclick=async()=>{if(!currentFile)return;$('#undoBtn').disabled=true;try{const r=await fetch('/api/reverse',{method:'POST',body:form(currentFile)});const d=await r.json();if(!r.ok)throw new Error(d.detail||'No se pudo deshacer');$('#message').textContent='↶ Patch deshecho';$('#message').className='ok';$('#undoBtn').classList.add('hidden');$('#applyBtn').disabled=false}catch(e){$('#error').textContent=e.message;$('#error').classList.remove('hidden')}finally{$('#undoBtn').disabled=false}};
+$('#applyBtn').onclick=async()=>{if(!currentFile)return;const generation=patchGeneration;$('#applyBtn').disabled=true;try{const r=await fetch('/api/apply',{method:'POST',body:form(currentFile)});const d=await r.json();if(!r.ok)throw new Error(d.detail||'No se pudo aplicar');if(generation!==patchGeneration)return;$('#message').textContent='✓ Patch aplicado';$('#message').className='ok';$('#error').classList.add('hidden');$('#undoBtn').classList.remove('hidden');$('#doneBtn').classList.remove('hidden')}catch(e){if(generation!==patchGeneration)return;$('#error').textContent=e.message;$('#error').classList.remove('hidden');$('#applyBtn').disabled=false}};
+$('#undoBtn').onclick=async()=>{if(!currentFile)return;const generation=patchGeneration;$('#undoBtn').disabled=true;try{const r=await fetch('/api/reverse',{method:'POST',body:form(currentFile)});const d=await r.json();if(!r.ok)throw new Error(d.detail||'No se pudo deshacer');if(generation!==patchGeneration)return;$('#message').textContent='↶ Patch deshecho';$('#message').className='ok';$('#error').classList.add('hidden');$('#undoBtn').classList.add('hidden');$('#applyBtn').disabled=false}catch(e){if(generation!==patchGeneration)return;$('#error').textContent=e.message;$('#error').classList.remove('hidden')}finally{if(generation===patchGeneration)$('#undoBtn').disabled=false}};
 
 function renderDiff(text){
  const root=$('#preview'); if(!text.trim()){root.innerHTML='<div class="diffEmpty">No hay diff para mostrar.</div>';return}
@@ -473,6 +583,6 @@ async function runCommand(id){const project=selectedProject;if(!project)return;c
 function openRootModal(){if(!$('#rootChange').classList.contains('hidden')){$('#rootInput').value=$('#root').textContent;$('#rootError').classList.add('hidden');$('#rootModal').classList.remove('hidden');setTimeout(()=>{$('#rootInput').focus();$('#rootInput').select()},0)}}
 function closeRootModal(){$('#rootModal').classList.add('hidden')}
 $('#rootChange').onclick=openRootModal;$('#cancelRoot').onclick=closeRootModal;$('#rootModal').addEventListener('click',e=>{if(e.target===$('#rootModal'))closeRootModal()});$('#rootInput').addEventListener('keydown',e=>{if(e.key==='Enter')$('#saveRoot').click();if(e.key==='Escape')closeRootModal()});
-$('#saveRoot').onclick=async()=>{const path=$('#rootInput').value.trim();const btn=$('#saveRoot');btn.disabled=true;$('#rootError').classList.add('hidden');try{const r=await fetch('/api/root',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path})});const d=await r.json();if(!r.ok)throw new Error(d.detail||'No se pudo cambiar la carpeta');selectedProject='';currentFile=null;$('#projectSearch').value='';$('#clearProject').classList.remove('show');$('#card').classList.add('hidden');closeRootModal();await loadProjects()}catch(e){$('#rootError').textContent=e.message;$('#rootError').classList.remove('hidden')}finally{btn.disabled=false}};
+$('#saveRoot').onclick=async()=>{const path=$('#rootInput').value.trim();const btn=$('#saveRoot');btn.disabled=true;$('#rootError').classList.add('hidden');try{const r=await fetch('/api/root',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path})});const d=await r.json();if(!r.ok)throw new Error(d.detail||'No se pudo cambiar la carpeta');selectedProject='';clearPatch();$('#projectSearch').value='';$('#clearProject').classList.remove('show');$('#card').classList.add('hidden');closeRootModal();await loadProjects()}catch(e){$('#rootError').textContent=e.message;$('#rootError').classList.remove('hidden')}finally{btn.disabled=false}};
 loadProjects().catch(e=>{document.body.innerHTML='<pre>'+esc(e.message)+'</pre>'});
 </script></body></html>'''
